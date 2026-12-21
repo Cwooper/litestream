@@ -2,6 +2,7 @@ package internal_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"log/slog"
 	"strings"
 	"testing"
@@ -30,6 +31,145 @@ func TestInitLog_JSONHandler(t *testing.T) {
 	var buf bytes.Buffer
 	internal.InitLog(&buf, "INFO", "json", false)
 	slog.Default().Info("test message")
+}
+
+func TestNormalizeLogType(t *testing.T) {
+	tests := []struct {
+		name   string
+		input  string
+		want   string
+		wantOK bool
+	}{
+		{name: "empty defaults to text", input: "", want: "text", wantOK: true},
+		{name: "whitespace defaults to text", input: "  \t\n ", want: "text", wantOK: true},
+		{name: "lowercase text", input: "text", want: "text", wantOK: true},
+		{name: "mixed-case text", input: "Text", want: "text", wantOK: true},
+		{name: "uppercase trimmed text", input: "  TEXT  ", want: "text", wantOK: true},
+		{name: "lowercase json", input: "json", want: "json", wantOK: true},
+		{name: "uppercase json", input: "JSON", want: "json", wantOK: true},
+		{name: "mixed-case trimmed json", input: " Json ", want: "json", wantOK: true},
+		{name: "lowercase pretty", input: "pretty", want: "pretty", wantOK: true},
+		{name: "mixed-case pretty", input: "Pretty", want: "pretty", wantOK: true},
+		{name: "uppercase trimmed pretty", input: " PRETTY ", want: "pretty", wantOK: true},
+		{name: "invalid yaml", input: "yaml", want: "", wantOK: false},
+		{name: "invalid typo", input: "jsn", want: "", wantOK: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := internal.NormalizeLogType(tt.input)
+			if got != tt.want || ok != tt.wantOK {
+				t.Fatalf("NormalizeLogType(%q) = (%q, %v), want (%q, %v)", tt.input, got, ok, tt.want, tt.wantOK)
+			}
+		})
+	}
+}
+
+func TestInitLog_CaseInsensitiveAndTrimmedTypes(t *testing.T) {
+	orig := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(orig) })
+
+	tests := []struct {
+		name  string
+		typ   string
+		check func(t *testing.T, out string)
+	}{
+		{
+			name: "uppercase JSON",
+			typ:  "JSON",
+			check: func(t *testing.T, out string) {
+				var record map[string]any
+				if err := json.Unmarshal([]byte(out), &record); err != nil {
+					t.Fatalf("expected valid JSON log output, got %q: %v", out, err)
+				}
+				if record["msg"] != "test message" {
+					t.Fatalf("expected msg=%q, got %v", "test message", record["msg"])
+				}
+			},
+		},
+		{
+			name: "mixed-case trimmed JSON",
+			typ:  "  Json  ",
+			check: func(t *testing.T, out string) {
+				var record map[string]any
+				if err := json.Unmarshal([]byte(out), &record); err != nil {
+					t.Fatalf("expected valid JSON log output, got %q: %v", out, err)
+				}
+			},
+		},
+		{
+			name: "mixed-case Text",
+			typ:  "Text",
+			check: func(t *testing.T, out string) {
+				if !strings.Contains(out, `msg="test message"`) {
+					t.Fatalf("expected text log output, got %q", out)
+				}
+			},
+		},
+		{
+			name: "empty defaults to text",
+			typ:  "",
+			check: func(t *testing.T, out string) {
+				if !strings.Contains(out, `msg="test message"`) {
+					t.Fatalf("expected text log output, got %q", out)
+				}
+			},
+		},
+		{
+			name: "whitespace defaults to text",
+			typ:  "   ",
+			check: func(t *testing.T, out string) {
+				if !strings.Contains(out, `msg="test message"`) {
+					t.Fatalf("expected text log output, got %q", out)
+				}
+			},
+		},
+		{
+			name: "mixed-case Pretty",
+			typ:  "Pretty",
+			check: func(t *testing.T, out string) {
+				if !strings.Contains(out, "INF test message") {
+					t.Fatalf("expected pretty log output, got %q", out)
+				}
+			},
+		},
+		{
+			name: "uppercase trimmed Pretty",
+			typ:  "  PRETTY  ",
+			check: func(t *testing.T, out string) {
+				if !strings.Contains(out, "INF test message") {
+					t.Fatalf("expected pretty log output, got %q", out)
+				}
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			internal.InitLog(&buf, "INFO", tt.typ, false)
+			slog.Default().Info("test message")
+			tt.check(t, buf.String())
+		})
+	}
+}
+
+func TestInitLog_InvalidTypeFallsBackToText(t *testing.T) {
+	orig := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(orig) })
+
+	for _, typ := range []string{"yaml", "unknown", "jsn"} {
+		t.Run(typ, func(t *testing.T) {
+			var buf bytes.Buffer
+			internal.InitLog(&buf, "INFO", typ, false)
+			slog.Default().Info("fallback message")
+
+			out := buf.String()
+			if !strings.Contains(out, `msg="fallback message"`) {
+				t.Fatalf("expected text fallback output for %q, got %q", typ, out)
+			}
+		})
+	}
 }
 
 func TestInitLog_AddSource(t *testing.T) {

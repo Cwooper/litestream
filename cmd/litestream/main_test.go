@@ -4786,3 +4786,121 @@ func TestNewS3ReplicaFromConfig_CAFile(t *testing.T) {
 		})
 	}
 }
+
+func TestConfig_Validate_LoggingType(t *testing.T) {
+	orig := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(orig) })
+
+	t.Run("ValidTypes", func(t *testing.T) {
+		tests := []struct {
+			name string
+			yaml string
+		}{
+			{
+				name: "Omitted",
+				yaml: `
+dbs:
+  - path: /tmp/test.db
+    replica:
+      url: file:///tmp/replica
+`,
+			},
+			{
+				name: "Empty",
+				yaml: `
+logging:
+  type: ""
+dbs:
+  - path: /tmp/test.db
+    replica:
+      url: file:///tmp/replica
+`,
+			},
+			{
+				name: "Whitespace",
+				yaml: `
+logging:
+  type: "   "
+dbs:
+  - path: /tmp/test.db
+    replica:
+      url: file:///tmp/replica
+`,
+			},
+			{
+				name: "UppercaseJSON",
+				yaml: `
+logging:
+  type: JSON
+dbs:
+  - path: /tmp/test.db
+    replica:
+      url: file:///tmp/replica
+`,
+			},
+			{
+				name: "MixedCaseText",
+				yaml: `
+logging:
+  type: "  Text  "
+dbs:
+  - path: /tmp/test.db
+    replica:
+      url: file:///tmp/replica
+`,
+			},
+			{
+				name: "MixedCasePretty",
+				yaml: `
+logging:
+  type: Pretty
+dbs:
+  - path: /tmp/test.db
+    replica:
+      url: file:///tmp/replica
+`,
+			},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				if _, err := main.ParseConfig(strings.NewReader(tt.yaml), false); err != nil {
+					t.Fatalf("ParseConfig unexpected error: %v", err)
+				}
+				if _, err := main.ParseConfigNoLog(strings.NewReader(tt.yaml), false); err != nil {
+					t.Fatalf("ParseConfigNoLog unexpected error: %v", err)
+				}
+			})
+		}
+	})
+
+	t.Run("InvalidTypes", func(t *testing.T) {
+		for _, badType := range []string{"yaml", "jsn", "structured"} {
+			t.Run(badType, func(t *testing.T) {
+				yaml := "logging:\n  type: " + badType + "\ndbs:\n  - path: /tmp/test.db\n    replica:\n      url: file:///tmp/replica\n"
+
+				_, err := main.ParseConfig(strings.NewReader(yaml), false)
+				if err == nil {
+					t.Fatalf("expected error for invalid logging.type %q", badType)
+				}
+				if !errors.Is(err, main.ErrInvalidLogType) {
+					t.Errorf("expected ErrInvalidLogType, got %v", err)
+				}
+				var validationErr *main.ConfigValidationError
+				if !errors.As(err, &validationErr) {
+					t.Fatalf("expected ConfigValidationError, got %T: %v", err, err)
+				}
+				if validationErr.Field != "logging.type" {
+					t.Errorf("Field = %q, want %q", validationErr.Field, "logging.type")
+				}
+				if validationErr.Value != badType {
+					t.Errorf("Value = %v, want %q", validationErr.Value, badType)
+				}
+
+				if _, err := main.ParseConfigNoLog(strings.NewReader(yaml), false); !errors.Is(err, main.ErrInvalidLogType) {
+					t.Errorf("ParseConfigNoLog expected ErrInvalidLogType, got %v", err)
+				}
+			})
+		}
+	})
+}

@@ -33,6 +33,22 @@ type LoggingConfig struct {
 	Source bool   `yaml:"source"`
 }
 
+// NormalizeLogType returns the canonical lowercase log type for typ and
+// reports whether it is supported. An empty or whitespace-only value
+// defaults to "text".
+func NormalizeLogType(typ string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(typ)) {
+	case "", "text":
+		return "text", true
+	case "json":
+		return "json", true
+	case "pretty":
+		return "pretty", true
+	default:
+		return "", false
+	}
+}
+
 func InitLog(w io.Writer, level, typ string, addSource bool) {
 	logOptions := slog.HandlerOptions{
 		Level:       slog.LevelInfo,
@@ -58,8 +74,9 @@ func InitLog(w io.Writer, level, typ string, addSource bool) {
 		logOptions.Level = slog.LevelError
 	}
 
+	normalizedType, _ := NormalizeLogType(typ)
 	var logHandler slog.Handler
-	switch typ {
+	switch normalizedType {
 	case "json":
 		logHandler = slog.NewJSONHandler(w, &logOptions)
 	case "pretty":
@@ -74,7 +91,7 @@ func InitLog(w io.Writer, level, typ string, addSource bool) {
 			NoColor:     noColor,
 			ReplaceAttr: ReplaceAttr,
 		})
-	case "text", "":
+	default:
 		logHandler = slog.NewTextHandler(w, &logOptions)
 	}
 

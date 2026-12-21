@@ -60,6 +60,7 @@ var (
 	ErrInvalidShutdownSyncInterval     = errors.New("shutdown sync interval must be greater than 0")
 	ErrInvalidHeartbeatURL             = errors.New("heartbeat URL must be a valid HTTP or HTTPS URL")
 	ErrInvalidHeartbeatInterval        = errors.New("heartbeat interval must be at least 1 minute")
+	ErrInvalidLogType                  = errors.New("logging type must be one of: text, json, pretty")
 	ErrConfigFileNotFound              = errors.New("config file not found")
 )
 
@@ -459,6 +460,15 @@ func (c *Config) Validate() error {
 			Err:   ErrInvalidHeartbeatInterval,
 			Field: "heartbeat-interval",
 			Value: *c.HeartbeatInterval,
+		}
+	}
+
+	// Validate logging type
+	if _, ok := internal.NormalizeLogType(c.Logging.Type); !ok {
+		return &ConfigValidationError{
+			Err:   ErrInvalidLogType,
+			Field: "logging.type",
+			Value: c.Logging.Type,
 		}
 	}
 
