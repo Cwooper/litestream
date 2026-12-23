@@ -7992,3 +7992,130 @@ func TestDB_CloseUnderConcurrentWrites(t *testing.T) {
 		t.Fatalf("restored rows=%d, want >= %d", count, minExpected)
 	}
 }
+
+// hookedLTXStagingFile calls hook while a snapshot's pages are being copied, at
+// every 500th write and before sync.
+type hookedLTXStagingFile struct {
+	ltxStagingFile
+	hook   func()
+	writeN int
+}
+
+func (f *hookedLTXStagingFile) Write(p []byte) (int, error) {
+	if f.writeN++; f.writeN%500 == 0 {
+		f.hook()
+	}
+	return f.ltxStagingFile.Write(p)
+}
+
+func (f *hookedLTXStagingFile) Sync() error {
+	f.hook()
+	return f.ltxStagingFile.Sync()
+}
+
+// Ensure a full snapshot does not hold up application writes while it copies
+// the database, and that writes and checkpoints during the copy leave the
+// replica restorable to every committed row (issue #1332).
+func TestDB_SnapshotCopyAllowsWrites(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		snapshot func(ctx context.Context, db *DB) error
+	}{
+		{"Initial", func(ctx context.Context, db *DB) error { return db.Sync(ctx) }},
+		{"TruncateBoundary", func(ctx context.Context, db *DB) error { return db.Checkpoint(ctx, CheckpointModeTruncate) }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			db := NewDB(filepath.Join(t.TempDir(), "db"))
+			db.MonitorInterval = 0
+			db.CheckpointInterval = 0
+			db.MinCheckpointPageN = 1000000
+			client := &testReplicaClient{dir: t.TempDir()}
+			db.Replica = NewReplicaWithClient(db, client)
+			db.Replica.MonitorEnabled = false
+
+			// No busy timeout, so a write that meets the lock fails at once.
+			app, err := sql.Open("sqlite", db.Path()+"?_pragma=journal_mode(wal)&_pragma=busy_timeout(0)")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer app.Close()
+			if _, err := app.Exec(`CREATE TABLE t (id INTEGER PRIMARY KEY, data BLOB)`); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := app.Exec(`WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c LIMIT 2000) INSERT INTO t(data) SELECT randomblob(2000) FROM c`); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := db.Open(); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = db.Close(context.Background()) }()
+			if tt.name != "Initial" {
+				if err := db.Sync(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Rewrite old rows and add new ones, so pages the copy has and has
+			// not reached both change, then try to move them into the database.
+			var hooks int
+			var writeErrs []error
+			db.openLTXFile = func(name string, flag int, perm os.FileMode) (ltxStagingFile, error) {
+				f, err := defaultOpenLTXFile(name, flag, perm)
+				if err != nil || !isLTXStagingPath(name) {
+					return f, err
+				}
+				return &hookedLTXStagingFile{ltxStagingFile: f, hook: func() {
+					hooks++
+					if _, err := app.Exec(`UPDATE t SET data = randomblob(2000) WHERE id % 97 = ?`, hooks); err != nil {
+						writeErrs = append(writeErrs, err)
+					}
+					if _, err := app.Exec(`INSERT INTO t(data) VALUES (randomblob(9000))`); err != nil {
+						writeErrs = append(writeErrs, err)
+					}
+					if _, err := app.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+						writeErrs = append(writeErrs, err)
+					}
+				}}, nil
+			}
+			if err := tt.snapshot(ctx, db); err != nil {
+				t.Fatal(err)
+			}
+			db.openLTXFile = defaultOpenLTXFile
+			if hooks < 3 {
+				t.Fatalf("the application wrote %d times during the copy, want several", hooks)
+			}
+			if len(writeErrs) > 0 {
+				t.Fatalf("%d application statements failed during the copy, the first: %v", len(writeErrs), writeErrs[0])
+			}
+
+			if err := db.Sync(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Replica.Sync(ctx); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(t.TempDir(), "restored")
+			if err := NewReplicaWithClient(nil, client).Restore(ctx, RestoreOptions{OutputPath: path, IntegrityCheck: IntegrityCheckFull}); err != nil {
+				t.Fatal(err)
+			}
+			restored, err := sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer restored.Close()
+			const rows = `SELECT group_concat(id || ':' || hex(data), ',') FROM (SELECT * FROM t ORDER BY id)`
+			var got, want string
+			if err := app.QueryRow(rows).Scan(&want); err != nil {
+				t.Fatal(err)
+			}
+			if err := restored.QueryRow(rows).Scan(&got); err != nil {
+				t.Fatal(err)
+			}
+			if got != want {
+				t.Fatalf("restored rows differ from the database's (%d bytes against %d)", len(got), len(want))
+			}
+		})
+	}
+}

@@ -135,8 +135,11 @@ Litestream takes a full main-database-plus-WAL snapshot when a reset cannot be
 proven to preserve every change since the last synced position. A retained frame
 from an older WAL generation, or an earlier sync reaching EOF, does not prove
 continuity: intermediate generations may have been checkpointed and overwritten.
-Reset snapshots hold a writer barrier while copying pages and publishing the LTX.
-This can block application writes and increase I/O for large databases.
+Full snapshots hold a writer barrier only until the WAL is mapped. The long-running
+read transaction then keeps checkpoints from moving unmapped pages into the
+database during the copy. A fully backfilled WAL keeps the barrier for the whole
+copy, since a reader on read mark zero would let a write restart it. The copy
+still increases I/O for large databases.
 
 A controlled PASSIVE checkpoint can stay incremental when its writer barrier
 seals all committed frames and SQLite reports every sealed frame backfilled. The

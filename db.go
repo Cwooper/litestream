@@ -2492,6 +2492,9 @@ type syncInfo struct {
 	snapshotting bool   // if true, a full snapshot is required
 	reason       string // reason for snapshot
 	resetWAL     bool
+	// If true, a snapshot may release the caller's write transaction once it
+	// has mapped the WAL. A checkpoint barrier must outlive its snapshot.
+	releaseWriteTx bool
 }
 
 type syncResult struct {
@@ -2725,6 +2728,29 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 	if walCommit > 0 {
 		commit = walCommit
 	}
+
+	// The page map and commit size fix the snapshot's contents, so writers need
+	// not wait for the copy. The long-running read transaction protects it: no
+	// checkpoint can move a page into the database that the map does not already
+	// read from the WAL. A fully backfilled WAL keeps the barrier, since a
+	// reader on read mark zero would let a write restart it.
+	if info.snapshotting && db.rtx != nil && (snapshotTx != nil || info.releaseWriteTx) {
+		var busy, frames, backfill int
+		if err := db.db.QueryRowContext(ctx, `PRAGMA main.wal_checkpoint(NOOP)`).Scan(&busy, &frames, &backfill); err != nil {
+			return result, fmt.Errorf("query wal backfill: %w", err)
+		}
+		if busy == 0 && backfill < frames {
+			tx := snapshotTx
+			if tx == nil {
+				tx = exec.writeTx
+			}
+			if err := rollback(tx); err != nil {
+				return result, fmt.Errorf("release snapshot barrier: %w", err)
+			}
+			snapshotTx, exec.writeTx = nil, nil
+		}
+	}
+
 	var sz int64
 	if maxOffset > 0 {
 		sz = maxOffset - info.offset
@@ -3299,12 +3325,13 @@ func (db *DB) checkpointWithExecutor(ctx context.Context, mode string, exec *syn
 			s.lastSyncedWALOffset = exec.state.lastSyncedWALOffset
 		})
 	snapshotInfo := syncInfo{
-		offset:       WALHeaderSize,
-		salt1:        binary.BigEndian.Uint32(other[16:]),
-		salt2:        binary.BigEndian.Uint32(other[20:]),
-		snapshotting: true,
-		reason:       "checkpoint boundary snapshot",
-		resetWAL:     true,
+		offset:         WALHeaderSize,
+		salt1:          binary.BigEndian.Uint32(other[16:]),
+		salt2:          binary.BigEndian.Uint32(other[20:]),
+		snapshotting:   true,
+		reason:         "checkpoint boundary snapshot",
+		resetWAL:       true,
+		releaseWriteTx: true,
 	}
 	result, err = db.sync(ctx, true, exec, snapshotInfo, 0)
 	if err != nil {
