@@ -421,7 +421,8 @@ func AssertNoSnapshotOnCheckpoint(t *testing.T, report *LTXBehaviorReport) {
 		}
 
 		if isExpectedRecoverySnapshot(snapEv.Reason) ||
-			isExpectedTruncateBoundarySnapshot(checkpointEv, snapEv) {
+			isExpectedTruncateBoundarySnapshot(checkpointEv, snapEv) ||
+			isExpectedRestartRaceSnapshot(checkpointEv, snapEv) {
 			expectedSnapshots++
 			continue
 		}
@@ -497,11 +498,18 @@ func isExpectedRecoverySnapshot(reason string) bool {
 		strings.Contains(reason, "wal header salt reset")
 }
 
-// PR #1292 requires emergency TRUNCATE checkpoints to take a boundary snapshot;
+// PR #1292 requires TRUNCATE checkpoints to take a boundary snapshot;
 // issue #1198 tracks the remaining cost of those full L0 snapshots.
 func isExpectedTruncateBoundarySnapshot(checkpoint, snapshot LTXEvent) bool {
 	return strings.EqualFold(checkpoint.CheckpointMode, "TRUNCATE") &&
 		snapshot.Reason == "checkpoint boundary snapshot"
+}
+
+// An application write can restart the WAL between an emergency RESTART and the
+// barrier that seals it, which leaves the reset unproven.
+func isExpectedRestartRaceSnapshot(checkpoint, snapshot LTXEvent) bool {
+	return strings.EqualFold(checkpoint.CheckpointMode, "RESTART") &&
+		snapshot.Reason == "wal salt reset"
 }
 
 // PrintBehaviorReport prints a human-readable summary of the behavioral report.
@@ -674,7 +682,7 @@ func parseCompactionComplete(line string) (LTXEvent, bool) {
 }
 
 func parseCheckpoint(line string) (LTXEvent, bool) {
-	// Match checkpoint log lines: msg=checkpoint mode=PASSIVE/TRUNCATE
+	// Match checkpoint log lines: msg=checkpoint mode=PASSIVE/RESTART/TRUNCATE
 	// Also match: msg="checkpoint" mode=...
 	// Exclude compaction/snapshot msg= lines (not substring in db name/path)
 	if strings.Contains(line, "msg=compaction") || strings.Contains(line, `msg="compaction"`) ||

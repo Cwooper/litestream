@@ -117,7 +117,7 @@ sequenceDiagram
 
 These distinctions come from [SQLite's checkpoint API](https://sqlite.org/c3ref/wal_checkpoint_v2.html). A successful SQL statement alone does not prove the checkpoint finished; inspect returned busy/frame counts.
 
-`DB.checkpointIfNeeded` uses PASSIVE for routine thresholds and intervals. At the emergency truncate threshold it first attempts PASSIVE, then may use blocking TRUNCATE; the executor coordinates the required sync and snapshot boundary. Read that function and `checkpointWithExecutor` for current policy. The automatic policy does not use RESTART. The public `DB.Checkpoint` takes a context and mode.
+`DB.checkpointIfNeeded` uses PASSIVE for routine thresholds and intervals. At the emergency truncate threshold it first attempts PASSIVE, then may use blocking RESTART; the executor coordinates the required sync and snapshot boundary. Read that function and `checkpointWithExecutor` for current policy. The automatic policy does not use TRUNCATE, which resets the WAL before reporting its frame counts and so always needs a full boundary snapshot. The public `DB.Checkpoint` takes a context and mode.
 
 ## Driver and pragma scope
 
@@ -149,6 +149,12 @@ replace the old frames without requiring a snapshot. Reader replacement, unknown
 generations, and process restarts invalidate this optimization. A separate,
 conservative sealed-frame proof checks retained source frames and their tail.
 
+A RESTART checkpoint waits for readers but leaves the WAL in place until the next
+write. Litestream follows it with the PASSIVE checkpoint above, whose barrier
+seals any commits that landed before the RESTART. If an application write
+restarts the WAL before that barrier is held, there is no proof and Litestream
+takes the full snapshot.
+
 Every Litestream pooled connection sets PERSIST_WAL. Startup attaches locally
 before returning from Open, and snapshots/compaction wait for successful startup
 sync. Failure to attach to an existing local database is returned to the caller;
@@ -156,8 +162,8 @@ a database that does not exist yet remains eligible for later initialization.
 
 Litestream temporarily sets journal_size_limit on the connection performing its
 sequence write to the byte equivalent of truncate-page-n (including WAL headers).
-This lets a successful PASSIVE restart reclaim an oversized physical WAL without
-a blocking TRUNCATE and boundary snapshot. A negative truncate-page-n disables
+This lets Litestream's restart reclaim an oversized physical WAL without a
+TRUNCATE and boundary snapshot. A negative truncate-page-n disables
 this limit; zero uses the default truncate threshold. The setting bounds retained
 space at Litestream's restart, not active WAL growth or restarts performed by an
 application connection with a different policy.

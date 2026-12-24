@@ -830,7 +830,7 @@ func TestDB_CheckpointPassiveRestartSkipsTruncate(t *testing.T) {
 	}
 
 	passiveBaseline := testutil.ToFloat64(checkpointNCounterVec.WithLabelValues(db.Path(), CheckpointModePassive))
-	truncateBaseline := testutil.ToFloat64(checkpointNCounterVec.WithLabelValues(db.Path(), CheckpointModeTruncate))
+	restartBaseline := testutil.ToFloat64(checkpointNCounterVec.WithLabelValues(db.Path(), CheckpointModeRestart))
 
 	db.chkMu.RLock()
 	err = db.Sync(t.Context())
@@ -844,10 +844,10 @@ func TestDB_CheckpointPassiveRestartSkipsTruncate(t *testing.T) {
 	}
 
 	if got := testutil.ToFloat64(checkpointNCounterVec.WithLabelValues(db.Path(), CheckpointModePassive)) - passiveBaseline; got == 0 {
-		t.Fatal("expected a passive checkpoint attempt before truncate")
+		t.Fatal("expected a passive checkpoint attempt before restart")
 	}
-	if got := testutil.ToFloat64(checkpointNCounterVec.WithLabelValues(db.Path(), CheckpointModeTruncate)) - truncateBaseline; got != 0 {
-		t.Fatalf("truncate checkpoints=%v, want 0 after passive restarted the wal", got)
+	if got := testutil.ToFloat64(checkpointNCounterVec.WithLabelValues(db.Path(), CheckpointModeRestart)) - restartBaseline; got != 0 {
+		t.Fatalf("restart checkpoints=%v, want 0 after passive restarted the wal", got)
 	}
 
 	db.mu.RLock()
@@ -919,7 +919,7 @@ func TestDB_CheckpointTruncateSkipsRepeatedPassiveWithoutProgress(t *testing.T) 
 	}
 
 	passiveBaseline := testutil.ToFloat64(checkpointNCounterVec.WithLabelValues(db.Path(), CheckpointModePassive))
-	truncateBaseline := testutil.ToFloat64(checkpointNCounterVec.WithLabelValues(db.Path(), CheckpointModeTruncate))
+	restartBaseline := testutil.ToFloat64(checkpointNCounterVec.WithLabelValues(db.Path(), CheckpointModeRestart))
 
 	for range 2 {
 		if err := db.Sync(t.Context()); err != nil {
@@ -931,8 +931,8 @@ func TestDB_CheckpointTruncateSkipsRepeatedPassiveWithoutProgress(t *testing.T) 
 		t.Fatalf("passive checkpoints=%v, want 1 across repeated blocked syncs", got)
 	}
 
-	if got := testutil.ToFloat64(checkpointNCounterVec.WithLabelValues(db.Path(), CheckpointModeTruncate)) - truncateBaseline; got != 2 {
-		t.Fatalf("truncate checkpoints=%v, want 2 across repeated blocked syncs", got)
+	if got := testutil.ToFloat64(checkpointNCounterVec.WithLabelValues(db.Path(), CheckpointModeRestart)) - restartBaseline; got != 2 {
+		t.Fatalf("restart checkpoints=%v, want 2 across repeated blocked syncs", got)
 	}
 
 	db.mu.RLock()
@@ -954,8 +954,8 @@ func TestDB_CheckpointTruncateSkipsRepeatedPassiveWithoutProgress(t *testing.T) 
 	if got := testutil.ToFloat64(checkpointNCounterVec.WithLabelValues(db.Path(), CheckpointModePassive)) - passiveBaseline; got != 2 {
 		t.Fatalf("passive checkpoints=%v, want 2 after threshold cleared", got)
 	}
-	if got := testutil.ToFloat64(checkpointNCounterVec.WithLabelValues(db.Path(), CheckpointModeTruncate)) - truncateBaseline; got != 3 {
-		t.Fatalf("truncate checkpoints=%v, want 3 after threshold cleared", got)
+	if got := testutil.ToFloat64(checkpointNCounterVec.WithLabelValues(db.Path(), CheckpointModeRestart)) - restartBaseline; got != 3 {
+		t.Fatalf("restart checkpoints=%v, want 3 after threshold cleared", got)
 	}
 
 	if err := tx.Rollback(); err != nil {
@@ -977,11 +977,12 @@ func TestDB_CheckpointTruncateSkipsRepeatedPassiveWithoutProgress(t *testing.T) 
 		t.Fatal(err)
 	}
 
-	if got := testutil.ToFloat64(checkpointNCounterVec.WithLabelValues(db.Path(), CheckpointModePassive)) - passiveBaseline; got != 4 {
-		t.Fatalf("passive checkpoints=%v, want 4 after wal restart", got)
+	// The unblocked RESTART adds the PASSIVE pass that seals the WAL.
+	if got := testutil.ToFloat64(checkpointNCounterVec.WithLabelValues(db.Path(), CheckpointModePassive)) - passiveBaseline; got != 5 {
+		t.Fatalf("passive checkpoints=%v, want 5 after wal restart", got)
 	}
-	if got := testutil.ToFloat64(checkpointNCounterVec.WithLabelValues(db.Path(), CheckpointModeTruncate)) - truncateBaseline; got != 4 {
-		t.Fatalf("truncate checkpoints=%v, want 4 after wal restart", got)
+	if got := testutil.ToFloat64(checkpointNCounterVec.WithLabelValues(db.Path(), CheckpointModeRestart)) - restartBaseline; got != 4 {
+		t.Fatalf("restart checkpoints=%v, want 4 after wal restart", got)
 	}
 }
 
@@ -7262,6 +7263,170 @@ func TestDB_PassiveCheckpointReclaimsWAL(t *testing.T) {
 	}
 }
 
+func beginWALResetReader(t *testing.T, db *DB) *sql.Tx {
+	t.Helper()
+	sqldb, err := sql.Open("sqlite", db.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sqldb.Close() })
+	tx, err := sqldb.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tx.Rollback() })
+	var n int
+	if err := tx.QueryRow(`SELECT count(*) FROM data`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return tx
+}
+
+func TestDB_EmergencyCheckpointBehindReaderStaysIncremental(t *testing.T) {
+	db, app := newWALResetTestDB(t)
+	insertWALResetRows(t, app, 40)
+	if err := db.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	reader := beginWALResetReader(t, db)
+	insertWALResetRows(t, app, 40)
+
+	// End the read only after it has blocked the PASSIVE attempt.
+	var logs bytes.Buffer
+	db.Logger = slog.New(&logHookHandler{
+		Handler: slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}),
+		hook: func(record slog.Record) {
+			if record.Message == "forcing restart checkpoint" {
+				if err := reader.Rollback(); err != nil {
+					t.Error(err)
+				}
+			}
+		},
+	})
+	db.TruncatePageN = 16
+	limit := calcWALSize(uint32(db.pageSize), uint32(db.TruncatePageN))
+	before, err := db.walFileSize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	after, err := db.walFileSize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(logs.String(), "snap=true") {
+		t.Fatalf("emergency checkpoint took a full snapshot\n%s", logs.String())
+	}
+	if !strings.Contains(logs.String(), "mode=RESTART") {
+		t.Fatalf("emergency checkpoint did not run\n%s", logs.String())
+	}
+	if before <= limit || after > limit {
+		t.Fatalf("physical WAL size before=%d after=%d limit=%d", before, after, limit)
+	}
+	insertWALResetRows(t, app, 1)
+	if err := db.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	assertWALResetRestore(t, db, 81)
+
+	// The space the file keeps must not count as over the threshold.
+	if err := db.Close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	logs.Reset()
+	reopened := NewDB(db.Path())
+	reopened.MonitorInterval = 0
+	reopened.TruncatePageN = db.TruncatePageN
+	reopened.Replica = NewReplicaWithClient(reopened, db.Replica.Client)
+	reopened.Replica.MonitorEnabled = false
+	reopened.Logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	if err := reopened.Open(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reopened.Close(context.Background()) }()
+	if err := reopened.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(logs.String(), "msg=checkpoint") {
+		t.Fatalf("checkpoint on the first sync after a start\n%s", logs.String())
+	}
+}
+
+func TestDB_RestartCheckpointWithConcurrentWrites(t *testing.T) {
+	const beforeCheckpoint, afterCheckpoint = "db sync", "checkpoint"
+	for _, tt := range []struct {
+		name         string
+		at           string
+		readerAtEnd  bool
+		then         string
+		wantSnapshot bool
+	}{
+		{"CommitBeforeCheckpoint", beforeCheckpoint, false, ``, false},
+		{"WriteAfterCheckpoint", afterCheckpoint, false, ``, true},
+		{"SecondRestart", afterCheckpoint, false, `PRAGMA wal_checkpoint(PASSIVE); INSERT INTO heartbeat VALUES (1)`, true},
+		{"TruncateAfterCheckpoint", afterCheckpoint, false, `PRAGMA wal_checkpoint(TRUNCATE); INSERT INTO heartbeat VALUES (1)`, true},
+		{"TruncateLast", afterCheckpoint, false, `PRAGMA wal_checkpoint(TRUNCATE)`, true},
+		// The reader makes the update append to the old generation, which is
+		// then checkpointed and restarted only once.
+		{"AppendThenRestart", afterCheckpoint, true, `PRAGMA wal_checkpoint(PASSIVE); INSERT INTO heartbeat VALUES (1)`, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			db, app := newWALResetTestDB(t)
+			db.BusyTimeout = 10 * time.Millisecond
+			insertWALResetRows(t, app, 40)
+			if err := db.Sync(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			insertWALResetRows(t, app, 40)
+			var reader *sql.Tx
+			if tt.readerAtEnd {
+				reader = beginWALResetReader(t, db)
+			}
+
+			var logs bytes.Buffer
+			fired := false
+			db.Logger = slog.New(&logHookHandler{
+				Handler: slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}),
+				hook: func(record slog.Record) {
+					if fired || record.Message != tt.at {
+						return
+					}
+					fired = true
+					mustExecApp(t, app, `UPDATE data SET value=x'1234' WHERE id=1`)
+					if reader != nil {
+						if err := reader.Rollback(); err != nil {
+							t.Fatal(err)
+						}
+					}
+					mustExecApp(t, app, tt.then)
+				},
+			})
+			if err := db.Checkpoint(t.Context(), CheckpointModeRestart); err != nil {
+				t.Fatal(err)
+			}
+			if !fired {
+				t.Fatal("concurrent write was not reached")
+			}
+			if got := strings.Contains(logs.String(), "snap=true"); got != tt.wantSnapshot {
+				t.Errorf("snapshot=%v, want %v\n%s", got, tt.wantSnapshot, logs.String())
+			}
+			if err := db.Sync(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			restored := assertWALResetRestore(t, db, 80)
+			var value string
+			if err := restored.QueryRow(`SELECT hex(value) FROM data WHERE id=1`).Scan(&value); err != nil {
+				t.Fatal(err)
+			}
+			if value != "1234" {
+				t.Errorf("concurrent update was lost: restored %d bytes", len(value)/2)
+			}
+		})
+	}
+}
+
 func TestDB_OpenReturnsLocalInitializationError(t *testing.T) {
 	t.Run("PathIsDirectory", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "db")
@@ -7706,7 +7871,7 @@ func TestDB_SnapshotNotStarvedByStuckReader(t *testing.T) {
 	db.Logger = slog.New(&logHookHandler{
 		Handler: slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelDebug}),
 		hook: func(record slog.Record) {
-			if record.Message == "forcing truncate checkpoint" {
+			if record.Message == "forcing restart checkpoint" {
 				n++
 				mustExecApp(t, app, fmt.Sprintf(`UPDATE data SET value='%d' WHERE id IN (1, 40)`, n))
 			}

@@ -62,13 +62,12 @@ const (
 //  2. CheckpointInterval (PASSIVE): Time-based non-blocking checkpoint.
 //     Ensures regular checkpointing even with low write volume.
 //
-//  3. TruncatePageN (TRUNCATE): Blocking checkpoint at ~121k pages (~500MB).
+//  3. TruncatePageN (RESTART): Blocking checkpoint at ~121k pages (~500MB).
 //     Emergency brake for runaway WAL growth. Can block writes while waiting
 //     for long-lived read transactions. Configurable with a default backstop.
 //
-// The RESTART checkpoint mode was permanently removed due to production issues
-// with indefinite write blocking (issue #724). All checkpoints now use either
-// PASSIVE (non-blocking) or TRUNCATE (emergency only) modes.
+// RESTART and TRUNCATE checkpoints block writes while they wait for readers, so
+// no lower threshold may use them (issue #724).
 type DB struct {
 	mu       sync.RWMutex
 	execSem  *semaphore.Weighted
@@ -150,12 +149,14 @@ type DB struct {
 	// for faster restores. Default: 1000 pages (~4MB with 4KB page size).
 	MinCheckpointPageN int
 
-	// Threshold of WAL size, in pages, before a forced truncation checkpoint.
-	// A forced truncation checkpoint will block new transactions and wait for
-	// existing transactions to finish before issuing a checkpoint and
-	// truncating the WAL.
+	// Threshold of WAL size, in pages, before a forced checkpoint. A forced
+	// checkpoint blocks new write transactions while it waits, up to BusyTimeout,
+	// for existing transactions to finish. Each sync retries it until it
+	// succeeds. The file then shrinks to this size, unless an application write
+	// restarts the WAL first. That takes a full snapshot, and the file shrinks at
+	// Litestream's next restart.
 	//
-	// Uses TRUNCATE checkpoint mode (blocking). Prevents unbounded WAL growth
+	// Uses RESTART checkpoint mode (blocking). Prevents unbounded WAL growth
 	// from long-lived read transactions. Default: 121359 pages (~500MB with 4KB
 	// page size). Set to 0 to retain the default emergency threshold.
 	TruncatePageN int
@@ -1867,9 +1868,9 @@ func (db *DB) syncLocked(ctx context.Context, maxSyncWALBytes int64, checkpoint 
 	}
 
 	// Checkpoint checks normally wait until the WAL is fully synced, but the
-	// emergency truncate threshold must be honored even mid catch-up:
+	// emergency threshold must be honored even mid catch-up:
 	// sustained writes could otherwise keep every chunk limited and defer the
-	// truncate checkpoint indefinitely, growing the WAL without bound.
+	// emergency checkpoint indefinitely, growing the WAL without bound.
 	if checkpoint && (!result.limited || result.syncedToWALEnd || db.exceedsTruncateThreshold(result.origWALSize)) {
 		db.setSyncDiagPhase(diagPhaseCheckpointIfNeeded, func(s *diagState) {
 			s.txID = exec.pos.TXID
@@ -1959,7 +1960,7 @@ func (db *DB) verifyAndSyncWithProof(ctx context.Context, checkpointing bool, ex
 // checkpointIfNeeded performs a checkpoint based on configured thresholds.
 // Checks thresholds in priority order: TruncatePageN → MinCheckpointPageN → CheckpointInterval.
 //
-// TruncatePageN uses TRUNCATE mode (blocking). Others use PASSIVE mode, which
+// TruncatePageN uses RESTART mode (blocking). Others use PASSIVE mode, which
 // briefly holds the write lock to seal the WAL and can be skipped when the
 // database is busy.
 //
@@ -1975,15 +1976,15 @@ func (db *DB) checkpointIfNeeded(ctx context.Context, exec *syncExecutor, origWA
 		exec.state.truncatePassiveFailed = false
 	}
 
-	// Priority 1: Emergency truncate checkpoint (TRUNCATE mode, blocking)
+	// Priority 1: Emergency checkpoint (RESTART mode, blocking)
 	// This prevents unbounded WAL growth from long-lived read transactions.
 	if db.exceedsTruncateThreshold(origWALSize) {
 		truncateThreshold := calcWALSize(uint32(db.pageSize), uint32(db.effectiveTruncatePageN()))
 
 		if !exec.state.truncatePassiveFailed {
 			// Try a PASSIVE checkpoint first: if it restarts the WAL and brings
-			// the synced offset below the threshold, the blocking TRUNCATE and
-			// its mandatory boundary snapshot are skipped.
+			// the synced offset below the threshold, the blocking RESTART is
+			// skipped.
 			if restarted, err := db.checkpointWithExecutor(ctx, CheckpointModePassive, exec); err != nil {
 				if !isSQLiteBusyError(err) {
 					return err
@@ -1993,7 +1994,7 @@ func (db *DB) checkpointIfNeeded(ctx context.Context, exec *syncExecutor, origWA
 			} else if restarted {
 				exec.state.truncatePassiveFailed = false
 				if !db.exceedsTruncateThreshold(exec.state.lastSyncedWALOffset) {
-					db.Logger.Info("wal restarted by passive checkpoint, skipping truncate checkpoint",
+					db.Logger.Info("wal restarted by passive checkpoint, skipping restart checkpoint",
 						"wal_size", origWALSize,
 						"threshold", truncateThreshold)
 					return nil
@@ -2003,10 +2004,10 @@ func (db *DB) checkpointIfNeeded(ctx context.Context, exec *syncExecutor, origWA
 			}
 		}
 
-		db.Logger.Info("forcing truncate checkpoint",
+		db.Logger.Info("forcing restart checkpoint",
 			"wal_size", origWALSize,
 			"threshold", truncateThreshold)
-		restarted, err := db.checkpointWithExecutor(ctx, CheckpointModeTruncate, exec)
+		restarted, err := db.checkpointWithExecutor(ctx, CheckpointModeRestart, exec)
 		if restarted || !db.exceedsTruncateThreshold(exec.state.lastSyncedWALOffset) {
 			exec.state.truncatePassiveFailed = false
 		}
@@ -2057,7 +2058,7 @@ func (db *DB) checkpointIfNeeded(ctx context.Context, exec *syncExecutor, origWA
 }
 
 // exceedsTruncateThreshold returns true once walSize has grown past the
-// emergency truncate checkpoint threshold.
+// emergency checkpoint threshold.
 func (db *DB) exceedsTruncateThreshold(walSize int64) bool {
 	truncatePageN := db.effectiveTruncatePageN()
 	return truncatePageN > 0 && db.pageSize != 0 &&
@@ -2134,7 +2135,8 @@ func (db *DB) bumpLitestreamSeq(ctx context.Context) (err error) {
 	}
 	defer func() { err = errors.Join(err, conn.Close()) }()
 	if pageN := db.effectiveTruncatePageN(); pageN > 0 && db.pageSize > 0 {
-		limit := calcWALSize(uint32(db.pageSize), uint32(pageN))
+		// A file at the threshold counts as over it on the first sync after a start.
+		limit := calcWALSize(uint32(db.pageSize), uint32(pageN)) - 1
 		defer func() {
 			if _, restoreErr := conn.ExecContext(context.WithoutCancel(ctx), "PRAGMA journal_size_limit = -1"); restoreErr != nil {
 				err = errors.Join(err, fmt.Errorf("restore persistent journal size limit: %w", restoreErr))
@@ -3137,7 +3139,7 @@ func (db *DB) checkpointWithExecutor(ctx context.Context, mode string, exec *syn
 	// Try getting a checkpoint lock, will fail during snapshots. Skipping is
 	// safe since the next sync retries.
 	if !db.chkMu.TryLock() {
-		if mode == CheckpointModeTruncate {
+		if mode != CheckpointModePassive {
 			db.Logger.Info("checkpoint skipped, snapshot in progress", "mode", mode)
 		} else {
 			db.Logger.Log(ctx, internal.LevelTrace, "checkpoint skipped, snapshot in progress", "mode", mode)
@@ -3169,6 +3171,26 @@ func (db *DB) checkpointWithExecutor(ctx context.Context, mode string, exec *syn
 		return false, fmt.Errorf("cannot copy wal before checkpoint: %w", err)
 	}
 	exec.applySyncResult(result)
+
+	// RESTART waits out readers but leaves the frames in the WAL until the next
+	// write. Its own counts prove nothing once it drops the write lock, so a
+	// PASSIVE pass seals the WAL behind a barrier.
+	if mode == CheckpointModeRestart {
+		db.setSyncDiagPhase(diagPhaseCheckpointExec,
+			func(s *diagState) {
+				s.checkpointMode = mode
+				s.lastSyncedWALOffset = exec.state.lastSyncedWALOffset
+			})
+		walFrameN, ckptFrameN, err := db.execCheckpoint(ctx, mode)
+		if err != nil || walFrameN != ckptFrameN {
+			return false, err
+		}
+		// An application TRUNCATE may have emptied the WAL since.
+		if err := db.ensureWALExists(ctx); err != nil {
+			return false, fmt.Errorf("ensure wal exists after restart checkpoint: %w", err)
+		}
+		mode = CheckpointModePassive
+	}
 
 	var proof *walResetProof
 	var barrierTx *sql.Tx

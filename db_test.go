@@ -375,7 +375,7 @@ func TestDB_Sync(t *testing.T) {
 		}
 	})
 
-	// Ensure DB forces a truncate checkpoint once WAL exceeds the threshold.
+	// Ensure DB forces a checkpoint that shrinks the WAL once it exceeds the threshold.
 	t.Run("TruncatePageN", func(t *testing.T) {
 		db, sqldb := testingutil.MustOpenDBs(t)
 		defer testingutil.MustCloseDBs(t, db, sqldb)
@@ -406,7 +406,7 @@ func TestDB_Sync(t *testing.T) {
 		}
 
 		if got := walPageCountForTest(t, db); got > 1 {
-			t.Fatalf("expected truncate checkpoint to shrink wal, pages=%d", got)
+			t.Fatalf("expected checkpoint to shrink wal, pages=%d", got)
 		}
 	})
 
