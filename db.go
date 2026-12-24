@@ -157,6 +157,9 @@ type DB struct {
 	// Uses TRUNCATE checkpoint mode (blocking). Prevents unbounded WAL growth
 	// from long-lived read transactions. Default: 121359 pages (~500MB with 4KB
 	// page size). Set to 0 to retain the default emergency threshold.
+	//
+	// The snapshot that follows does not block writes, so the WAL regrows by
+	// what is written while the database is copied, which can pass this size.
 	TruncatePageN int
 
 	// Time between automatic checkpoints in the WAL. This is done to allow
@@ -285,30 +288,29 @@ const (
 type diagPhase string
 
 const (
-	diagPhaseStarting                       diagPhase = "starting"
-	diagPhaseEnsureWAL                      diagPhase = "ensure_wal"
-	diagPhaseVerifyAndSync                  diagPhase = "verify_and_sync"
-	diagPhaseCheckpointIfNeeded             diagPhase = "checkpoint_if_needed"
-	diagPhaseUpdateMetrics                  diagPhase = "update_metrics"
-	diagPhaseStatWAL                        diagPhase = "stat_wal"
-	diagPhaseVerify                         diagPhase = "verify"
-	diagPhaseSyncLTX                        diagPhase = "sync_ltx"
-	diagPhaseSyncOpenLTX                    diagPhase = "sync_open_ltx"
-	diagPhaseSyncPageMap                    diagPhase = "sync_page_map"
-	diagPhaseSyncPrepareLTX                 diagPhase = "sync_prepare_ltx"
-	diagPhaseWriteLTXFromDB                 diagPhase = "write_ltx_from_db"
-	diagPhaseWriteLTXFromWAL                diagPhase = "write_ltx_from_wal"
-	diagPhaseCloseLTX                       diagPhase = "close_ltx"
-	diagPhaseFsyncLTX                       diagPhase = "fsync_ltx"
-	diagPhaseRenameLTX                      diagPhase = "rename_ltx"
-	diagPhaseSyncComplete                   diagPhase = "sync_complete"
-	diagPhaseCheckpointLock                 diagPhase = "checkpoint_lock"
-	diagPhaseCheckpointReadWALHeader        diagPhase = "checkpoint_read_wal_header"
-	diagPhaseCheckpointCopyBefore           diagPhase = "checkpoint_copy_before"
-	diagPhaseCheckpointExec                 diagPhase = "checkpoint_exec"
-	diagPhaseCheckpointVerifyRestart        diagPhase = "checkpoint_verify_restart"
-	diagPhaseCheckpointSnapshotBoundaryLock diagPhase = "checkpoint_snapshot_boundary_lock"
-	diagPhaseCheckpointSnapshotBoundary     diagPhase = "checkpoint_snapshot_boundary"
+	diagPhaseStarting                   diagPhase = "starting"
+	diagPhaseEnsureWAL                  diagPhase = "ensure_wal"
+	diagPhaseVerifyAndSync              diagPhase = "verify_and_sync"
+	diagPhaseCheckpointIfNeeded         diagPhase = "checkpoint_if_needed"
+	diagPhaseUpdateMetrics              diagPhase = "update_metrics"
+	diagPhaseStatWAL                    diagPhase = "stat_wal"
+	diagPhaseVerify                     diagPhase = "verify"
+	diagPhaseSyncLTX                    diagPhase = "sync_ltx"
+	diagPhaseSyncOpenLTX                diagPhase = "sync_open_ltx"
+	diagPhaseSyncPageMap                diagPhase = "sync_page_map"
+	diagPhaseSyncPrepareLTX             diagPhase = "sync_prepare_ltx"
+	diagPhaseWriteLTXFromDB             diagPhase = "write_ltx_from_db"
+	diagPhaseWriteLTXFromWAL            diagPhase = "write_ltx_from_wal"
+	diagPhaseCloseLTX                   diagPhase = "close_ltx"
+	diagPhaseFsyncLTX                   diagPhase = "fsync_ltx"
+	diagPhaseRenameLTX                  diagPhase = "rename_ltx"
+	diagPhaseSyncComplete               diagPhase = "sync_complete"
+	diagPhaseCheckpointLock             diagPhase = "checkpoint_lock"
+	diagPhaseCheckpointReadWALHeader    diagPhase = "checkpoint_read_wal_header"
+	diagPhaseCheckpointCopyBefore       diagPhase = "checkpoint_copy_before"
+	diagPhaseCheckpointExec             diagPhase = "checkpoint_exec"
+	diagPhaseCheckpointVerifyRestart    diagPhase = "checkpoint_verify_restart"
+	diagPhaseCheckpointSnapshotBoundary diagPhase = "checkpoint_snapshot_boundary"
 )
 
 type diagState struct {
@@ -1641,8 +1643,8 @@ func (db *DB) initLocal(ctx context.Context) (err error) {
 		return fmt.Errorf("create _litestream_seq table: %w", err)
 	}
 
-	// Create a lock table to force write locks during sync.
-	// The sync write transaction always rolls back so no data should be in this table.
+	// Create a lock table to force the write lock during passive checkpoints.
+	// That transaction always rolls back so no data should be in this table.
 	if _, err := db.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS _litestream_lock (id INTEGER);`); err != nil {
 		return fmt.Errorf("create _litestream_lock table: %w", err)
 	}
@@ -2492,6 +2494,7 @@ type syncInfo struct {
 	snapshotting bool   // if true, a full snapshot is required
 	reason       string // reason for snapshot
 	resetWAL     bool
+	walPinned    bool // if true, a commit was made since the read transaction began
 }
 
 type syncResult struct {
@@ -2633,23 +2636,13 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 		defer db.chkMu.RUnlock()
 	}
 
-	var snapshotTx *sql.Tx
-	defer func() {
-		if snapshotTx != nil {
-			if rollbackErr := rollback(snapshotTx); rollbackErr != nil {
-				err = errors.Join(err, fmt.Errorf("rollback snapshot barrier: %w", rollbackErr))
-			}
-		}
-	}()
-	lockSnapshot := func() error {
-		if exec.writeTx == nil {
-			var err error
-			snapshotTx, err = db.db.BeginTx(ctx, nil)
-			if err != nil {
-				return fmt.Errorf("begin snapshot barrier: %w", err)
-			}
-			if _, err := snapshotTx.ExecContext(ctx, `INSERT INTO _litestream_lock (id) VALUES (1);`); err != nil {
-				return fmt.Errorf("acquire snapshot barrier: %w", err)
+	// A commit made while the read transaction is open keeps the WAL from being
+	// fully checkpointed, so no write can restart it during the copy. The caller
+	// may have made that commit already, or hold the write lock.
+	pinWAL := func() error {
+		if exec.writeTx == nil && !info.walPinned {
+			if err := db.bumpLitestreamSeq(ctx); err != nil {
+				return fmt.Errorf("pin wal for snapshot: %w", err)
 			}
 		}
 		info.snapshotting = true
@@ -2657,7 +2650,7 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 		return nil
 	}
 	if info.snapshotting {
-		if err := lockSnapshot(); err != nil {
+		if err := pinWAL(); err != nil {
 			return result, err
 		}
 	}
@@ -2678,7 +2671,7 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 		// If we cannot verify the previous frame
 		var pfmError *PrevFrameMismatchError
 		if rd, err = NewWALReaderWithOffset(ctx, walFile, info.offset, info.salt1, info.salt2, walReaderLogger); errors.As(err, &pfmError) {
-			if err := lockSnapshot(); err != nil {
+			if err := pinWAL(); err != nil {
 				return result, err
 			}
 			info.reason = "wal changed after verification"
@@ -3269,30 +3262,8 @@ func (db *DB) checkpointWithExecutor(ctx context.Context, mode string, exec *syn
 		return true, nil
 	}
 
-	// Start a transaction. This will be promoted immediately after.
-	db.setSyncDiagPhase(diagPhaseCheckpointSnapshotBoundaryLock,
-		func(s *diagState) {
-			s.checkpointMode = mode
-			s.lastSyncedWALOffset = exec.state.lastSyncedWALOffset
-		})
-	tx, err := db.db.BeginTx(ctx, nil)
-	if err != nil {
-		return false, fmt.Errorf("begin: %w", err)
-	}
-	defer func() { _ = rollback(tx) }()
-
-	// Insert into the lock table to promote to a write tx. The lock table
-	// insert will never actually occur because our tx will be rolled back,
-	// however, it will ensure our tx grabs the write lock. Unfortunately,
-	// we can't call "BEGIN IMMEDIATE" as we are already in a transaction.
-	if _, err := tx.ExecContext(ctx, `INSERT INTO _litestream_lock (id) VALUES (1);`); err != nil {
-		return false, fmt.Errorf("_litestream_lock: %w", err)
-	}
-
-	exec.writeTx = tx
-	defer func() { exec.writeTx = nil }()
-
-	// Copy anything that may have occurred after the checkpoint.
+	// Copy anything that may have occurred after the checkpoint. The sequence
+	// write above already pinned the WAL.
 	db.setSyncDiagPhase(diagPhaseCheckpointSnapshotBoundary,
 		func(s *diagState) {
 			s.checkpointMode = mode
@@ -3305,19 +3276,13 @@ func (db *DB) checkpointWithExecutor(ctx context.Context, mode string, exec *syn
 		snapshotting: true,
 		reason:       "checkpoint boundary snapshot",
 		resetWAL:     true,
+		walPinned:    true,
 	}
 	result, err = db.sync(ctx, true, exec, snapshotInfo, 0)
 	if err != nil {
 		return false, fmt.Errorf("cannot snapshot after checkpoint: %w", err)
 	}
 	exec.applySyncResult(result)
-
-	// Release write lock before exiting.
-	// Use rollback() helper for consistency with releaseReadLock() and the
-	// defer above. See issue #934.
-	if err := rollback(tx); err != nil {
-		return false, fmt.Errorf("rollback post-checkpoint tx: %w", err)
-	}
 
 	exec.state.syncedSinceCheckpoint = false
 	return true, nil

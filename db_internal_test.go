@@ -7992,3 +7992,163 @@ func TestDB_CloseUnderConcurrentWrites(t *testing.T) {
 		t.Fatalf("restored rows=%d, want >= %d", count, minExpected)
 	}
 }
+
+// hookedLTXStagingFile calls hook while a snapshot's pages are being copied, at
+// every 250th write and before sync.
+type hookedLTXStagingFile struct {
+	ltxStagingFile
+	hook   func()
+	writeN int
+}
+
+func (f *hookedLTXStagingFile) Write(p []byte) (int, error) {
+	if f.writeN++; f.writeN%250 == 0 {
+		f.hook()
+	}
+	return f.ltxStagingFile.Write(p)
+}
+
+func (f *hookedLTXStagingFile) Sync() error {
+	f.hook()
+	return f.ltxStagingFile.Sync()
+}
+
+// Ensure a full snapshot does not hold up application writes while it copies
+// the database, and that writes and checkpoints during the copy leave the
+// replica restorable to every committed row (issue #1332).
+func TestDB_SnapshotCopyAllowsWrites(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		walRows  int // rows rewritten in the WAL, but not in the database, before the copy
+		snapshot func(ctx context.Context, db *DB) error
+	}{
+		{"Initial", 0, func(ctx context.Context, db *DB) error { return db.Sync(ctx) }},
+		{"InitialLargeWAL", 500, func(ctx context.Context, db *DB) error { return db.Sync(ctx) }},
+		{"ReopenFullyCheckpointed", 0, func(ctx context.Context, db *DB) error { return db.Sync(ctx) }},
+		{"TruncateBoundary", 0, func(ctx context.Context, db *DB) error { return db.Checkpoint(ctx, CheckpointModeTruncate) }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			path := filepath.Join(t.TempDir(), "db")
+			client := &testReplicaClient{dir: t.TempDir()}
+			newDB := func() *DB {
+				db := NewDB(path)
+				db.MonitorInterval = 0
+				db.CheckpointInterval = 0
+				db.MinCheckpointPageN = 1000000
+				db.Replica = NewReplicaWithClient(db, client)
+				db.Replica.MonitorEnabled = false
+				return db
+			}
+			db := newDB()
+
+			// No busy timeout, so a write that meets the lock fails at once.
+			app, err := sql.Open("sqlite", path+"?_pragma=journal_mode(wal)&_pragma=busy_timeout(0)&_pragma=wal_autocheckpoint(0)")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer app.Close()
+			if _, err := app.Exec(`CREATE TABLE t (id INTEGER PRIMARY KEY, data BLOB)`); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := app.Exec(`WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c LIMIT 1000) INSERT INTO t(data) SELECT randomblob(2000) FROM c`); err != nil {
+				t.Fatal(err)
+			}
+
+			mustExecApp(t, app, `PRAGMA wal_checkpoint(TRUNCATE)`)
+			if tt.walRows > 0 {
+				mustExecApp(t, app, fmt.Sprintf(`UPDATE t SET data = randomblob(2000) WHERE id <= %d`, tt.walRows))
+			}
+
+			if err := db.Open(); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = db.Close(context.Background()) }()
+			if tt.name == "ReopenFullyCheckpointed" || tt.name == "TruncateBoundary" {
+				if err := db.Sync(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tt.name == "ReopenFullyCheckpointed" {
+				// Reset the WAL while Litestream is stopped, and leave none of it
+				// for a checkpoint to do, so the new read transaction ignores it.
+				if err := db.Close(ctx); err != nil {
+					t.Fatal(err)
+				}
+				mustExecApp(t, app, `PRAGMA wal_checkpoint(TRUNCATE)`)
+				mustExecApp(t, app, `UPDATE t SET data = randomblob(2000)`)
+				mustExecApp(t, app, `PRAGMA wal_checkpoint(PASSIVE)`)
+				db = newDB()
+				if err := db.Open(); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Rewrite old rows and add new ones, so pages the copy has and has
+			// not reached both change, then try to move them into the database.
+			var hooks, backfilled int
+			var writeErrs []error
+			db.openLTXFile = func(name string, flag int, perm os.FileMode) (ltxStagingFile, error) {
+				f, err := defaultOpenLTXFile(name, flag, perm)
+				if err != nil || !isLTXStagingPath(name) {
+					return f, err
+				}
+				return &hookedLTXStagingFile{ltxStagingFile: f, hook: func() {
+					hooks++
+					if _, err := app.Exec(`UPDATE t SET data = randomblob(2000) WHERE id % 97 = ?`, hooks); err != nil {
+						writeErrs = append(writeErrs, err)
+					}
+					if _, err := app.Exec(`INSERT INTO t(data) VALUES (randomblob(9000))`); err != nil {
+						writeErrs = append(writeErrs, err)
+					}
+					var busy, frames, n int
+					if err := app.QueryRow(`PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &frames, &n); err != nil {
+						writeErrs = append(writeErrs, err)
+					}
+					backfilled = max(backfilled, n)
+				}}, nil
+			}
+			if err := tt.snapshot(ctx, db); err != nil {
+				t.Fatal(err)
+			}
+			db.openLTXFile = defaultOpenLTXFile
+			if hooks < 3 {
+				t.Fatalf("the application wrote %d times during the copy, want several", hooks)
+			}
+			if len(writeErrs) > 0 {
+				t.Fatalf("%d application statements failed during the copy, the first: %v", len(writeErrs), writeErrs[0])
+			}
+			if backfilled < tt.walRows/2 { // two rows fit on a page
+				t.Fatalf("checkpoints moved %d pages into the database during the copy, want at least %d", backfilled, tt.walRows/2)
+			}
+			t.Logf("%d writes, and %d pages checkpointed, during the copy", hooks, backfilled)
+
+			if err := db.Sync(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Replica.Sync(ctx); err != nil {
+				t.Fatal(err)
+			}
+			restoredPath := filepath.Join(t.TempDir(), "restored")
+			if err := NewReplicaWithClient(nil, client).Restore(ctx, RestoreOptions{OutputPath: restoredPath, IntegrityCheck: IntegrityCheckFull}); err != nil {
+				t.Fatal(err)
+			}
+			restored, err := sql.Open("sqlite", restoredPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer restored.Close()
+			const rows = `SELECT group_concat(id || ':' || hex(data), ',') FROM (SELECT * FROM t ORDER BY id)`
+			var got, want string
+			if err := app.QueryRow(rows).Scan(&want); err != nil {
+				t.Fatal(err)
+			}
+			if err := restored.QueryRow(rows).Scan(&got); err != nil {
+				t.Fatal(err)
+			}
+			if got != want {
+				t.Fatalf("restored rows differ from the database's (%d bytes against %d)", len(got), len(want))
+			}
+		})
+	}
+}
