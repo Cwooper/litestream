@@ -81,7 +81,7 @@ The diagram shows the successful replication startup path. A configured restore 
 
 ## WAL Monitoring and Checkpoints
 
-`DB.monitor` calls `DB.Sync(ctx)` on the monitor interval. Sync processes committed WAL frames in bounded chunks, emits local L0 files, updates the local position and notifies the replica. The executor semaphore serializes work on the sync state and is released between bounded chunks. WAL capture must respect committed frame boundaries and skip SQLite's reserved lock page. See [`db.go`](../db.go), [`wal_reader.go`](../wal_reader.go), and [SQLite internals](SQLITE_INTERNALS.md).
+`DB.monitor` calls `DB.Sync(ctx)` on the monitor interval. Sync processes committed WAL frames in bounded chunks, emits local L0 files, updates the local position and notifies the replica. The executor semaphore serializes work on the sync state and is released between bounded chunks, though a checkpoint, or a snapshot that must catch up first, syncs the whole backlog under it. WAL capture must respect committed frame boundaries and skip SQLite's reserved lock page. See [`db.go`](../db.go), [`wal_reader.go`](../wal_reader.go), and [SQLite internals](SQLITE_INTERNALS.md).
 
 The long-running read transaction prevents outside checkpoints from invalidating WAL data Litestream still needs. Other SQLite connections can continue writing. `DB.Checkpoint(ctx, mode)` coordinates under the executor semaphore. Checkpoint work skips a pass if a snapshot holds the checkpoint lock. The checkpoint path coordinates the read transaction, captures any required WAL data, and updates the sync state when the WAL restarts. See [`db.go`](../db.go).
 

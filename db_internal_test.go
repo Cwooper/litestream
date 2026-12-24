@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -5512,15 +5513,13 @@ func TestDB_LastPageMatch_RejectsChangedWAL(t *testing.T) {
 	}
 }
 
-type verificationLogHandler struct {
+type logHookHandler struct {
 	slog.Handler
-	verify func()
+	hook func(slog.Record)
 }
 
-func (h *verificationLogHandler) Handle(ctx context.Context, record slog.Record) error {
-	if record.Message == "verify" {
-		h.verify()
-	}
+func (h *logHookHandler) Handle(ctx context.Context, record slog.Record) error {
+	h.hook(record)
 	return h.Handler.Handle(ctx, record)
 }
 
@@ -5587,9 +5586,12 @@ func TestDB_CheckpointPassive_CachesLastLTXPage(t *testing.T) {
 				db.lastLTXPage = nil
 			}
 			barriers := 0
-			db.Logger = slog.New(&verificationLogHandler{
+			db.Logger = slog.New(&logHookHandler{
 				Handler: slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelDebug}),
-				verify: func() {
+				hook: func(record slog.Record) {
+					if record.Message != "verify" {
+						return
+					}
 					if _, err := sqldb.Exec(`BEGIN IMMEDIATE`); err == nil {
 						if _, err := sqldb.Exec(`ROLLBACK`); err != nil {
 							t.Fatal(err)
@@ -7393,6 +7395,337 @@ func TestDB_SnapshotRejectsResetAfterFailedCheckpoint(t *testing.T) {
 	}
 	if value != "1234" {
 		t.Fatalf("restored value=%s, want 1234", value)
+	}
+}
+
+func holdReadLock(t *testing.T, db *DB) *sql.Tx {
+	t.Helper()
+	sqldb, err := sql.Open("sqlite", db.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sqldb.Close() })
+	tx, err := sqldb.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tx.Rollback() })
+	var n int
+	if err := tx.QueryRow(`SELECT count(*) FROM data`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return tx
+}
+
+// tornSnapshotSetup leaves row 1 in the WAL and row 40 only in the database
+// file, so a snapshot reads each of them from a different place.
+func tornSnapshotSetup(t *testing.T, db *DB, app *sql.DB) {
+	t.Helper()
+	insertWALResetRows(t, app, 40)
+	mustExecApp(t, app, `UPDATE data SET value='0' WHERE id=40`)
+	if err := db.Checkpoint(t.Context(), CheckpointModePassive); err != nil {
+		t.Fatal(err)
+	}
+	mustExecApp(t, app, `UPDATE data SET value='0' WHERE id=1`)
+	if err := db.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// readSnapshotRows returns the values of rows 1 and 40 as a snapshot holds
+// them. After tornSnapshotSetup, a transaction that sets one sets both, so they
+// differ only in a torn snapshot.
+func readSnapshotRows(t *testing.T, r io.ReadCloser) (first, last string) {
+	t.Helper()
+	defer func() {
+		if err := r.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	path := filepath.Join(t.TempDir(), "restored.db")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(ltx.NewDecoder(r).DecodeDatabaseTo(f), f.Close()); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restored.Close()
+	if err := restored.QueryRow(`SELECT a.value, b.value FROM data a, data b WHERE a.id=1 AND b.id=40`).Scan(&first, &last); err != nil {
+		t.Fatal(err)
+	}
+	return first, last
+}
+
+// A checkpoint without the write barrier can move commits into the database
+// file that no sync has read, and then stop without restarting the WAL.
+func TestDB_SnapshotConsistentAfterStoppedCheckpoint(t *testing.T) {
+	for _, tt := range []struct{ mode, stoppedBy string }{
+		{CheckpointModeRestart, "Writer"},
+		{CheckpointModeRestart, "Reader"},
+		{CheckpointModeRestart, "Cancel"},
+		{CheckpointModeTruncate, "Reader"},
+	} {
+		t.Run(tt.mode+tt.stoppedBy, func(t *testing.T) {
+			db, app := newWALResetTestDB(t)
+			db.BusyTimeout = 10 * time.Millisecond
+			tornSnapshotSetup(t, db, app)
+			mustExecApp(t, app, `INSERT INTO heartbeat VALUES (1)`)
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var committed, stopped bool
+			db.Logger = slog.New(&logHookHandler{
+				Handler: slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelDebug}),
+				hook: func(record slog.Record) {
+					if record.Message == "db sync" && !committed {
+						committed = true
+						mustExecApp(t, app, `UPDATE data SET value='1' WHERE id IN (1, 40)`)
+						if tt.stoppedBy == "Reader" {
+							holdReadLock(t, db)
+							mustExecApp(t, app, `INSERT INTO heartbeat VALUES (1)`)
+						}
+					} else if record.Message == "checkpoint" && !stopped {
+						stopped = true
+						switch tt.stoppedBy {
+						case "Writer":
+							mustExecApp(t, app, `BEGIN IMMEDIATE`)
+						case "Cancel":
+							cancel()
+						}
+					}
+				},
+			})
+			err := db.Checkpoint(ctx, tt.mode)
+			if tt.stoppedBy == "Writer" && !isSQLiteBusyError(err) ||
+				tt.stoppedBy == "Reader" && err != nil ||
+				tt.stoppedBy == "Cancel" && !errors.Is(err, context.Canceled) {
+				t.Fatalf("checkpoint error=%v", err)
+			}
+
+			// A sync that fails has not caught up.
+			openLTXFile := db.openLTXFile
+			db.openLTXFile = func(string, int, os.FileMode) (ltxStagingFile, error) { return nil, syscall.ENOSPC }
+			if err := db.Sync(t.Context()); !errors.Is(err, syscall.ENOSPC) {
+				t.Fatalf("sync error=%v, want no space", err)
+			}
+			db.openLTXFile = openLTXFile
+
+			_, r, err := db.SnapshotReader(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if first, last := readSnapshotRows(t, r); first != "1" || last != "1" {
+				t.Fatalf("snapshot rows=%s,%s, want 1,1", first, last)
+			}
+		})
+	}
+}
+
+// Canceling a PASSIVE checkpoint releases its write barrier early, so a commit
+// no sync has read can land before the next read transaction begins, and a
+// later checkpoint may backfill it.
+func TestDB_SnapshotConsistentAfterCanceledPassiveCheckpoint(t *testing.T) {
+	db, app := newWALResetTestDB(t)
+	tornSnapshotSetup(t, db, app)
+	mustExecApp(t, app, `PRAGMA busy_timeout=5000`)
+	reader := holdReadLock(t, db) // keeps the commit below from restarting the WAL
+	mustExecApp(t, app, `INSERT INTO heartbeat VALUES (1)`)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	db.Logger = slog.New(&logHookHandler{
+		Handler: slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelDebug}),
+		hook: func(record slog.Record) {
+			if record.Message == "checkpoint" {
+				cancel()
+				mustExecApp(t, app, `UPDATE data SET value='1' WHERE id IN (1, 40)`)
+			}
+		},
+	})
+	if err := db.Checkpoint(ctx, CheckpointModePassive); !errors.Is(err, context.Canceled) {
+		t.Fatalf("checkpoint error=%v, want canceled", err)
+	}
+	if err := reader.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	mustExecApp(t, app, `PRAGMA wal_checkpoint(PASSIVE)`)
+
+	_, r, err := db.SnapshotReader(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first, last := readSnapshotRows(t, r); first != "1" || last != "1" {
+		t.Fatalf("snapshot rows=%s,%s, want 1,1", first, last)
+	}
+}
+
+// After a start, a sync limited by MaxSyncWALBytes leaves the position behind
+// commits that an application checkpoint has moved, or can still move, into the
+// database file.
+func TestDB_SnapshotConsistentDuringCatchUp(t *testing.T) {
+	for _, checkpointAt := range []string{"while-stopped", "during-copy"} {
+		t.Run(checkpointAt, func(t *testing.T) {
+			db, app := newWALResetTestDB(t)
+			tornSnapshotSetup(t, db, app)
+			if err := db.Close(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			mustExecApp(t, app, `INSERT INTO heartbeat VALUES (1)`)
+			mustExecApp(t, app, `UPDATE data SET value='1' WHERE id IN (1, 40)`)
+			if checkpointAt == "while-stopped" {
+				mustExecApp(t, app, `PRAGMA wal_checkpoint(PASSIVE)`)
+			}
+
+			if err := db.Open(); err != nil {
+				t.Fatal(err)
+			}
+			db.MaxSyncWALBytes = 1 // one transaction at a time
+			if result, err := db.syncOnce(t.Context(), db.MaxSyncWALBytes); err != nil {
+				t.Fatal(err)
+			} else if !result.limited {
+				t.Fatal("first sync was not limited")
+			}
+
+			_, r, err := db.SnapshotReader(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if checkpointAt == "during-copy" {
+				mustExecApp(t, app, `PRAGMA wal_checkpoint(PASSIVE)`)
+			}
+			if first, last := readSnapshotRows(t, r); first != last {
+				t.Fatalf("snapshot rows=%s,%s, want one transaction", first, last)
+			}
+		})
+	}
+}
+
+// A commit after every sync must not keep a snapshot from catching up, however
+// small the limit on each sync.
+func TestDB_SnapshotCatchUpEndsUnderSteadyWrites(t *testing.T) {
+	db, app := newWALResetTestDB(t)
+	tornSnapshotSetup(t, db, app)
+	if err := db.Close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	mustExecApp(t, app, `INSERT INTO heartbeat VALUES (1)`)
+	mustExecApp(t, app, `INSERT INTO heartbeat VALUES (1)`)
+	if err := db.Open(); err != nil {
+		t.Fatal(err)
+	}
+	db.MaxSyncWALBytes = 1
+	if _, err := db.syncOnce(t.Context(), db.MaxSyncWALBytes); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var syncs int
+	db.Logger = slog.New(&logHookHandler{
+		Handler: slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelDebug}),
+		hook: func(record slog.Record) {
+			if record.Message == "db sync" && ctx.Err() == nil {
+				mustExecApp(t, app, `INSERT INTO heartbeat VALUES (1)`)
+				if syncs++; syncs == 10 {
+					cancel()
+				}
+			}
+		},
+	})
+	_, r, err := db.SnapshotReader(ctx)
+	if err != nil {
+		t.Fatalf("snapshot error=%v after %d syncs", err, syncs)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// An application killed while it resets the WAL leaves a wal-index with no
+// frames beside the old WAL file. A sync then reads nothing, and has not caught
+// up with what the database file holds.
+func TestDB_SnapshotNotReadyAfterInterruptedReset(t *testing.T) {
+	db, app := newWALResetTestDB(t)
+	tornSnapshotSetup(t, db, app)
+	if err := db.Close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	mustExecApp(t, app, `UPDATE data SET value='1' WHERE id IN (1, 40)`)
+	mustExecApp(t, app, `PRAGMA wal_checkpoint(PASSIVE)`)
+	if err := db.Open(); err != nil {
+		t.Fatal(err)
+	}
+	wal, err := os.ReadFile(db.WALPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustExecApp(t, app, `PRAGMA wal_checkpoint(TRUNCATE)`)
+	if err := os.WriteFile(db.WALPath(), wal, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := db.SnapshotReader(t.Context()); !errors.Is(err, ErrDBNotReady) {
+		t.Fatalf("snapshot error=%v, want not ready", err)
+	}
+
+	// The next write replaces the old WAL.
+	mustExecApp(t, app, `INSERT INTO heartbeat VALUES (1)`)
+	if err := db.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	_, r, err := db.SnapshotReader(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first, last := readSnapshotRows(t, r); first != "1" || last != "1" {
+		t.Fatalf("snapshot rows=%s,%s, want 1,1", first, last)
+	}
+}
+
+// A stuck reader blocks every emergency checkpoint, so with a steady writer
+// each sync ends behind a new read transaction. Snapshots must go on.
+func TestDB_SnapshotNotStarvedByStuckReader(t *testing.T) {
+	db, app := newWALResetTestDB(t)
+	db.BusyTimeout = 10 * time.Millisecond
+	tornSnapshotSetup(t, db, app)
+	holdReadLock(t, db)
+	insertWALResetRows(t, app, 20)
+	if err := db.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	db.TruncatePageN = 16
+
+	var n int
+	db.Logger = slog.New(&logHookHandler{
+		Handler: slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelDebug}),
+		hook: func(record slog.Record) {
+			if record.Message == "forcing truncate checkpoint" {
+				n++
+				mustExecApp(t, app, fmt.Sprintf(`UPDATE data SET value='%d' WHERE id IN (1, 40)`, n))
+			}
+		},
+	})
+	for i := range 3 {
+		if err := db.Sync(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if n != i+1 {
+			t.Fatalf("emergency checkpoints=%d, want %d", n, i+1)
+		}
+		_, r, err := db.SnapshotReader(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if first, last := readSnapshotRows(t, r); first != strconv.Itoa(n) || last != first {
+			t.Fatalf("snapshot rows=%s,%s, want %d", first, last, n)
+		}
 	}
 }
 

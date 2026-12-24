@@ -77,6 +77,7 @@ type DB struct {
 	db       *sql.DB       // target database
 	f        *os.File      // long-running db file descriptor
 	rtx      *sql.Tx       // long running read transaction
+	caughtUp bool          // true once a sync has read every commit made before rtx
 	pageSize int           // page size, in bytes
 	notify   chan struct{} // closes on WAL change
 	chkMu    sync.RWMutex  // checkpoint lock
@@ -1737,7 +1738,7 @@ func (db *DB) acquireReadLock(ctx context.Context) error {
 	}
 
 	// Track transaction so we can release it later before checkpoint.
-	db.rtx = tx
+	db.rtx, db.caughtUp = tx, false
 	return nil
 }
 
@@ -2593,6 +2594,13 @@ func (exec *syncExecutor) applySyncResult(result syncResult) {
 // sync copies pending bytes from the real WAL to LTX.
 // Returns synced=true if an LTX file was created (i.e., there were new pages to sync).
 func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, info syncInfo, maxSyncWALBytes int64) (result syncResult, err error) {
+	var reachedEnd bool
+	defer func() {
+		if err == nil && reachedEnd {
+			db.caughtUp = true
+		}
+	}()
+
 	result.resetWAL = info.resetWAL
 	result.newWALSize = exec.state.lastSyncedWALOffset
 	result.syncedToWALEnd = exec.state.syncedToWALEnd
@@ -2698,7 +2706,8 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 	if err != nil {
 		return result, fmt.Errorf("read committed wal boundary: %w", err)
 	}
-	rd.SetEnd(WALHeaderSize + int64(n)*int64(db.pageSize+WALFrameHeaderSize))
+	walEnd := WALHeaderSize + int64(n)*int64(db.pageSize+WALFrameHeaderSize)
+	rd.SetEnd(walEnd)
 
 	fi, err := db.f.Stat()
 	if err != nil {
@@ -2729,6 +2738,7 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 	if maxOffset > 0 {
 		sz = maxOffset - info.offset
 	}
+	reachedEnd = info.offset+sz == walEnd
 	assert(sz >= 0, fmt.Sprintf("wal size must be positive: sz=%d, maxOffset=%d, info.offset=%d", sz, maxOffset, info.offset))
 	db.setSyncDiagPhase(diagPhaseSyncPrepareLTX,
 		func(s *diagState) {
@@ -3412,6 +3422,7 @@ func (r *snapshotReadCloser) Close() error {
 }
 
 // SnapshotReader returns the current position of the database & a reader that contains a full database snapshot.
+// It syncs first if the database file may hold commits past the synced position.
 // Internal checkpoints remain disabled until the reader reaches EOF or is
 // closed. Callers must close readers they do not fully consume; abandoning a
 // reader blocks checkpoints indefinitely.
@@ -3476,6 +3487,18 @@ func (db *DB) snapshotPosition(ctx context.Context) (*snapshotReadPosition, erro
 	}
 	if verified.snapshotting {
 		return nil, &DBNotReadyError{Reason: "WAL reset requires sync before snapshot"}
+	}
+
+	// Checkpoints can have backfilled any commit made before rtx began, and none
+	// made after it. Reach those commits first, or the copy could mix them with
+	// older WAL pages. The sync is not limited, or steady writes could stay ahead.
+	if !db.caughtUp {
+		if _, err := db.syncLocked(ctx, 0, false); isShutdownSyncRetryable(err) || (err == nil && !db.caughtUp) {
+			return nil, &DBNotReadyError{Reason: "WAL changed during sync before snapshot"}
+		} else if err != nil {
+			return nil, fmt.Errorf("sync before snapshot: %w", err)
+		}
+		return db.snapshotPosition(withExecHeld(ctx))
 	}
 	if walEndOffset < WALHeaderSize {
 		walEndOffset = WALHeaderSize

@@ -85,6 +85,8 @@ Increasing offsets within a B-tree page
 
 `DB.acquireReadLock` begins a long-lived transaction and reads `_litestream_seq` to establish the snapshot. A constant-only query does not replace that database read. The transaction's lifetime is deliberately detached from the requesting context; statement execution still uses the caller's context. `releaseReadLock`, checkpoint coordination, and shutdown own its cleanup. This pins checkpoint progress without preventing application writes. See [WAL concurrency](https://sqlite.org/wal.html#concurrency).
 
+A checkpoint can still backfill any commit made before that transaction began, whether or not Litestream has synced it. A snapshot at an earlier position would mix those pages with older ones from the WAL, so `DB.snapshotPosition` first runs a sync that reads all of them. The backfill count SQLite reports cannot replace this check: it can grow during the copy, an interrupted checkpoint does not update it, and WAL recovery resets it to zero.
+
 Keep rollback-journal locking descriptions separate from WAL locking. In WAL mode, IMMEDIATE and EXCLUSIVE transactions have the same writer behavior; neither is a recipe for blocking all readers. See [SQLite transactions](https://sqlite.org/lang_transaction.html). Check transaction mode and busy handling against the actual driver's pinned implementation before changing them.
 
 This WAL-mode example shows snapshot visibility, not a sequence of rollback-journal lock states. A and B are successive commit boundaries. SQLite allows multiple readers but only one writer at a time; an older reader can limit checkpoint progress while writes continue.
