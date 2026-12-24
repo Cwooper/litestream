@@ -8152,3 +8152,55 @@ func TestDB_SnapshotCopyAllowsWrites(t *testing.T) {
 		})
 	}
 }
+
+// Ensure a full snapshot that a PASSIVE checkpoint turns out to need does not
+// hold the checkpoint's write barrier while it copies the database.
+func TestDB_PassiveCheckpointSnapshotAllowsWrites(t *testing.T) {
+	ctx := t.Context()
+	db, app := newWALResetTestDB(t)
+	mustExecApp(t, app, `PRAGMA busy_timeout=0`)
+	insertWALResetRows(t, app, 80)
+	if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Read mark zero lets the application's next write restart the WAL.
+	if err := db.releaseReadLock(); err != nil {
+		t.Fatal(err)
+	}
+	mustExecApp(t, app, `PRAGMA wal_checkpoint(PASSIVE)`)
+	if err := db.acquireReadLock(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Commit that write while the checkpoint waits for its barrier.
+	mustExecApp(t, app, `BEGIN IMMEDIATE; INSERT INTO data(value) VALUES (zeroblob(3500))`)
+	committed := make(chan error, 1)
+	time.AfterFunc(200*time.Millisecond, func() {
+		_, err := app.Exec(`COMMIT`)
+		committed <- err
+	})
+	var copies int
+	var writeErr error
+	db.openLTXFile = func(name string, flag int, perm os.FileMode) (ltxStagingFile, error) {
+		copies++
+		if _, err := app.Exec(`INSERT INTO data(value) VALUES (zeroblob(3500))`); err != nil {
+			writeErr = err
+		}
+		return defaultOpenLTXFile(name, flag, perm)
+	}
+	err := db.Checkpoint(ctx, CheckpointModePassive)
+	db.openLTXFile = defaultOpenLTXFile
+	if err := errors.Join(err, <-committed); err != nil {
+		t.Fatal(err)
+	}
+	if copies == 0 {
+		t.Fatal("the checkpoint took no snapshot")
+	}
+	if writeErr != nil {
+		t.Fatalf("application write failed during the copy: %v", writeErr)
+	}
+	if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertWALResetRestore(t, db, 81+copies)
+}

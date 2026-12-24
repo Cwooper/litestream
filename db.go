@@ -3170,6 +3170,24 @@ func (db *DB) checkpointWithExecutor(ctx context.Context, mode string, exec *syn
 			return false, fmt.Errorf("_litestream_lock: %w", err)
 		}
 
+		// A write can restart the WAL before the barrier is held. The snapshot that
+		// needs does the checkpoint's work, so take it without the barrier.
+		info, err := db.verifyWithExecutor(ctx, exec, nil)
+		if err != nil {
+			return false, fmt.Errorf("verify wal before passive checkpoint: %w", err)
+		} else if info.snapshotting {
+			if err := rollback(barrierTx); err != nil {
+				return false, fmt.Errorf("release passive checkpoint barrier: %w", err)
+			}
+			barrierTx = nil
+			if result, err = db.sync(ctx, true, exec, info, 0); err != nil {
+				return false, fmt.Errorf("cannot snapshot before passive checkpoint: %w", err)
+			}
+			exec.applySyncResult(result)
+			exec.state.syncedSinceCheckpoint = false
+			return true, nil
+		}
+
 		exec.writeTx = barrierTx
 		defer func() { exec.writeTx = nil }()
 
